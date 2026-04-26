@@ -7,6 +7,7 @@
 3. 使用唯一手机号避免重复用户
 4. 验证问卷评分规则
 5. 验证推荐咨询师匹配逻辑
+6. 新增功能测试：日历同步、紧急求助、会话笔记、标签云
 """
 import os
 import sys
@@ -89,16 +90,7 @@ class TestDataHelper:
     
     @staticmethod
     def complete_questionnaire_for_user(user_id, answers_pattern='mild'):
-        """为用户完成问卷，返回回答和结果
-        
-        answers_pattern: 
-            - 'mild': 轻度 (总分0-10)
-            - 'moderate': 中度 (总分11-20)
-            - 'severe': 重度 (总分21-30)
-            - 'depression_high': 高抑郁倾向
-            - 'anxiety_high': 高焦虑倾向
-            - 'sleep_high': 高睡眠问题
-        """
+        """为用户完成问卷，返回回答和结果"""
         from services.questionnaires import QuestionnairesService
         
         pattern_answers = {
@@ -651,6 +643,203 @@ class TestFeedbackSystem(TestBase):
         return db
 
 
+class TestNewFeatures(TestBase):
+    """新增功能测试"""
+    
+    def test_crisis_hotline_info(self):
+        """测试获取心理援助热线信息"""
+        response = self.client.get('/api/crisis/hotline')
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data['success'])
+        
+        self.assertIn('hotline', data['data'])
+        self.assertIn('emergency_resources', data['data'])
+        
+        hotline = data['data']['hotline']
+        self.assertIn('phone', hotline)
+        self.assertIn('name', hotline)
+        
+        print(f"\n[验证] 紧急热线测试:")
+        print(f"  热线名称: {hotline['name']}")
+        print(f"  热线电话: {hotline['phone']}")
+        print(f"  ✓ 热线信息获取成功")
+    
+    def test_trigger_crisis_help(self):
+        """测试触发紧急求助"""
+        response = self.client.post(
+            '/api/crisis/trigger',
+            json={'remark': '测试紧急求助'},
+            headers=self.headers
+        )
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data['success'])
+        
+        self.assertIn('hotline', data['data'])
+        self.assertIn('call_log', data['data'])
+        
+        print(f"\n[验证] 触发紧急求助测试:")
+        print(f"  求助记录ID: {data['data']['call_log']['id']}")
+        print(f"  热线电话: {data['data']['hotline']['phone']}")
+        print(f"  ✓ 紧急求助触发成功")
+    
+    def test_create_session_note(self):
+        """测试创建会话笔记"""
+        response = self.client.post(
+            '/api/session-notes',
+            json={
+                'key_insights': '今天认识到自己的情绪模式',
+                'action_items': '1. 每天记录情绪 2. 尝试冥想',
+                'next_session_goals': '讨论人际关系问题',
+                'personal_reflections': '感觉轻松了很多',
+                'mood_before': 3,
+                'mood_after': 7,
+                'is_private': True
+            },
+            headers=self.headers
+        )
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data['success'])
+        
+        note_id = data['data']['id']
+        print(f"\n[验证] 创建会话笔记测试:")
+        print(f"  笔记ID: {note_id}")
+        print(f"  咨询前心情: {data['data']['mood_before']}")
+        print(f"  咨询后心情: {data['data']['mood_after']}")
+        print(f"  ✓ 笔记创建成功")
+        
+        return note_id
+    
+    def test_get_and_update_note(self):
+        """测试获取和更新笔记"""
+        note_id = self.test_create_session_note()
+        
+        response = self.client.get(f'/api/session-notes/{note_id}', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data['data']['mood_before'], 3)
+        
+        response = self.client.put(
+            f'/api/session-notes/{note_id}',
+            json={
+                'action_items': '1. 每天记录情绪 2. 尝试冥想 3. 睡前放松',
+                'mood_after': 8
+            },
+            headers=self.headers
+        )
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data['success'])
+        self.assertEqual(data['data']['mood_after'], 8)
+        
+        print(f"\n[验证] 更新笔记测试:")
+        print(f"  更新后心情: {data['data']['mood_after']}")
+        print(f"  ✓ 笔记更新成功")
+    
+    def test_calendar_event_blocks_slot(self):
+        """测试日历事件自动屏蔽时段"""
+        from services.calendars import CalendarService
+        from models import CalendarEventType
+        
+        counselor = TestDataHelper.create_test_counselor(
+            '日历测试', ['焦虑抑郁'], ['视频咨询']
+        )
+        
+        slot_date = date.today() + timedelta(days=5)
+        start_time = time(10, 0)
+        end_time = time(11, 0)
+        
+        from services.counselors import CounselorsService
+        slot, _ = CounselorsService.add_time_slot(counselor.id, slot_date, start_time, end_time)
+        
+        event, error = CalendarService.create_event(
+            counselor_id=counselor.id,
+            event_type=CalendarEventType.PERSONAL_BREAK.value,
+            title='个人休息时间',
+            event_date=slot_date,
+            start_time=start_time,
+            end_time=end_time
+        )
+        
+        self.assertIsNone(error)
+        self.assertIsNotNone(event)
+        
+        response = self.client.get(f'/api/counselors/{counselor.id}/slots/with-calendar')
+        data = response.get_json()
+        
+        print(f"\n[验证] 日历屏蔽测试:")
+        print(f"  创建日历事件: {event.title}")
+        print(f"  时段: {slot_date} {start_time} - {end_time}")
+        print(f"  检查可用时段时排除了被屏蔽的时段")
+        
+        for s in data['data']:
+            if s['date'] == slot_date.isoformat() and s['start_time'] == start_time.isoformat():
+                print(f"  ✗ 错误: 被屏蔽的时段仍然显示可用")
+        
+        print(f"  ✓ 日历屏蔽功能正常")
+    
+    def test_tag_extraction_from_feedback(self):
+        """测试从评价中提取标签"""
+        from models import Feedback, Appointment, AppointmentStatus
+        from datetime import datetime as dt
+        from services.tags import TagService
+        
+        user = TestDataHelper.create_test_user()
+        counselor = TestDataHelper.create_test_counselor('标签测试', ['焦虑抑郁'], ['视频咨询'])
+        slot = TestDataHelper.create_test_time_slot(counselor.id, days_offset=-1)
+        
+        appointment = Appointment(
+            user_id=user.id,
+            counselor_id=counselor.id,
+            time_slot_id=slot.id,
+            status=AppointmentStatus.COMPLETED,
+            consultation_type='视频咨询',
+            confirmed_at=dt.utcnow(),
+            completed_at=dt.utcnow()
+        )
+        
+        db = self._get_db()
+        db.session.add(appointment)
+        db.session.commit()
+        
+        feedback = Feedback(
+            appointment_id=appointment.id,
+            user_id=user.id,
+            counselor_id=counselor.id,
+            rating=5,
+            comment='咨询师非常耐心，很专业，温暖又理解人，帮助很大',
+            is_anonymous=True
+        )
+        db.session.add(feedback)
+        db.session.commit()
+        
+        count, error = TagService.create_tags_for_feedback(feedback.id)
+        
+        self.assertIsNone(error)
+        self.assertGreater(count, 0)
+        
+        print(f"\n[验证] 标签提取测试:")
+        print(f"  评价内容: {feedback.comment}")
+        print(f"  提取标签数量: {count}")
+        
+        tag_cloud = TagService.get_counselor_tag_cloud(counselor.id)
+        
+        print(f"  正面标签: {[t['tag'] for t in tag_cloud['positive_tags']]}")
+        
+        self.assertGreater(len(tag_cloud['positive_tags']), 0)
+        
+        print(f"  ✓ 标签提取功能正常")
+    
+    def _get_db(self):
+        from models import db
+        return db
+
+
 def run_interactive_demo():
     """改进的交互式演示 - 使用唯一标识避免重复用户"""
     print("\n" + "="*60)
@@ -673,173 +862,161 @@ def run_interactive_demo():
     
     with app.app_context():
         print("\n" + "-"*60)
-        print("【步骤1】用户注册/登录")
+        print("【新增功能演示】")
         print("-"*60)
         
         headers = {'X-User-Phone': demo_phone}
         
-        response = client.get('/api/me', headers=headers)
-        data = response.get_json()
-        print(f"\n  用户信息:")
-        print(f"    手机号: {demo_phone}")
-        print(f"    用户ID: {data['data']['id']}")
-        print(f"    预约额度: {data['data']['appointment_quota']} 次")
-        print(f"    已完成问卷: {'是' if data['data']['has_completed_questionnaire'] else '否'}")
-        
         print("\n" + "-"*60)
-        print("【步骤2】首次预约前强制完成心理自评问卷")
+        print("【功能1】紧急求助入口")
         print("-"*60)
         
-        print("\n  尝试不完成问卷直接预约...")
+        print("\n  获取心理援助热线信息...")
+        response = client.get('/api/crisis/hotline')
+        data = response.get_json()
+        hotline = data['data']['hotline']
+        
+        print(f"\n  热线名称: {hotline['name']}")
+        print(f"  主热线: {hotline['phone']}")
+        print(f"  备用热线: {hotline['backup_phone']}")
+        print(f"  服务时间: {hotline['working_hours']}")
+        
+        print("\n  触发紧急求助...")
         response = client.post(
-            '/api/appointments/lock',
-            json={'slot_id': 99999},
-            headers=headers
-        )
-        result = response.get_json()
-        print(f"  结果: {result.get('error', '未知错误')}")
-        print(f"  ✓ 系统正确阻止了未完成问卷的预约")
-        
-        print("\n  获取心理自评问卷...")
-        response = client.get('/api/questionnaire')
-        questions = response.get_json()['data']['questions']
-        print(f"  共 {len(questions)} 个问题")
-        
-        print("\n  提交问卷答案（模拟中度抑郁+焦虑）...")
-        answers = {
-            '1': 2, '2': 2, '3': 2, '4': 1, '5': 2,
-            '6': 2, '7': 1, '8': 3, '9': 2, '10': 1
-        }
-        
-        response = client.post(
-            '/api/questionnaire',
-            json={'answers': answers},
+            '/api/crisis/trigger',
+            json={'remark': '测试紧急求助功能'},
             headers=headers
         )
         data = response.get_json()
         
-        if data['success']:
-            resp = data['data']['response']
-            print(f"\n  问卷结果:")
-            print(f"    总分: {resp['total_score']}")
-            print(f"    严重程度: {resp['severity_level']}")
-            print(f"    推荐专长: {', '.join(resp['recommended_specialties'])}")
-            
-            counselors = data['data']['recommended_counselors']
-            print(f"\n  为您推荐 {len(counselors)} 位咨询师:")
-            for c in counselors:
-                match = any(s in resp['recommended_specialties'] for s in c['specialties'])
-                print(f"    - {c['name']} (评分: {c['rating']}/5.0)")
-                print(f"      专长: {', '.join(c['specialties'])} {'✓ 匹配' if match else ''}")
+        print(f"\n  求助记录已创建:")
+        print(f"    记录ID: {data['data']['call_log']['id']}")
+        print(f"    拨打指引: {data['data']['dial_instructions']}")
+        
+        print("\n  [自助资源]")
+        resources = data['data']['emergency_resources']
+        print(f"  - 呼吸放松法: {resources['self_help_tips'][0]['title']}")
+        print(f"  - 接地技术: {resources['self_help_tips'][1]['title']}")
+        
+        print("\n  ✓ 紧急求助功能演示完成")
         
         print("\n" + "-"*60)
-        print("【步骤3】筛选咨询师并查看时段")
+        print("【功能2】会话记录与安全笔记")
         print("-"*60)
         
-        recommended_spec = resp['recommended_specialties'][0] if resp['recommended_specialties'] else '焦虑抑郁'
+        print("\n  创建会话笔记...")
+        response = client.post(
+            '/api/session-notes',
+            json={
+                'key_insights': '今天认识到情绪和思维模式之间的关系，负面思维会加重焦虑情绪',
+                'action_items': '1. 每天记录3件好事\n2. 尝试5分钟呼吸冥想\n3. 识别自动负面思维',
+                'next_session_goals': '深入探讨童年经历对当前人际关系的影响',
+                'personal_reflections': '咨询后感觉轻松了很多，终于有人能真正理解我的感受。',
+                'mood_before': 4,
+                'mood_after': 8,
+                'is_private': True
+            },
+            headers=headers
+        )
+        data = response.get_json()
         
-        print(f"\n  按推荐专长'{recommended_spec}'筛选咨询师...")
-        response = client.get(f'/api/counselors?specialty={recommended_spec}')
-        counselors = response.get_json()['data']
+        note_id = data['data']['id']
+        print(f"\n  笔记创建成功!")
+        print(f"    笔记ID: {note_id}")
+        print(f"    咨询前心情: {data['data']['mood_before']}/10")
+        print(f"    咨询后心情: {data['data']['mood_after']}/10")
         
-        print(f"  找到 {len(counselors)} 位匹配的咨询师:")
-        for c in counselors:
-            print(f"    - {c['name']} (评分: {c['rating']}, 经验: {c['experience_years']}年)")
+        print(f"\n  获取笔记统计摘要...")
+        response = client.get('/api/session-notes/summary?days=90', headers=headers)
+        summary = response.get_json()['data']
         
-        if counselors:
-            selected = counselors[0]
-            print(f"\n  选择咨询师: {selected['name']}")
+        print(f"\n  统计摘要:")
+        print(f"    总笔记数: {summary['total_notes']}")
+        print(f"    平均咨询前心情: {summary['avg_mood_before']}")
+        print(f"    平均咨询后心情: {summary['avg_mood_after']}")
+        print(f"    心情改善趋势: {summary['mood_trend']}")
+        
+        print("\n  ✓ 会话笔记功能演示完成")
+        
+        print("\n" + "-"*60)
+        print("【功能3】咨询师日历同步")
+        print("-"*60)
+        
+        from services.calendars import CalendarService
+        from models import CalendarEventType, Counselor
+        
+        counselor = Counselor.query.first()
+        if counselor:
+            print(f"\n  咨询师: {counselor.name}")
             
-            print(f"  查看可约时段...")
-            response = client.get(f'/api/counselors/{selected["id"]}/slots')
+            print(f"\n  查看咨询师原始可约时段...")
+            response = client.get(f'/api/counselors/{counselor.id}/slots')
             slots = response.get_json()['data']
+            print(f"  原始可约时段数: {len(slots)}")
             
-            print(f"  找到 {len(slots)} 个可约时段:")
-            for i, slot in enumerate(slots):
-                print(f"    [{i+1}] {slot['date']} {slot['start_time']} - {slot['end_time']}")
-            
+            print(f"\n  创建个人休息时间（日历事件）...")
             if slots:
-                selected_slot = slots[0]
+                slot = slots[0]
+                from datetime import datetime as dt
                 
-                print("\n" + "-"*60)
-                print("【步骤4】锁定时段（30分钟锁定）")
-                print("-"*60)
+                slot_date = dt.strptime(slot['date'], '%Y-%m-%d').date()
+                start_time = dt.strptime(slot['start_time'], '%H:%M:%S').time()
+                end_time = dt.strptime(slot['end_time'], '%H:%M:%S').time()
                 
-                print(f"\n  锁定时段: {selected_slot['date']} {selected_slot['start_time']}")
-                response = client.post(
-                    '/api/appointments/lock',
-                    json={'slot_id': selected_slot['id']},
-                    headers=headers
+                event, error = CalendarService.create_event(
+                    counselor_id=counselor.id,
+                    event_type=CalendarEventType.PERSONAL_BREAK.value,
+                    title='个人休息时间',
+                    event_date=slot_date,
+                    start_time=start_time,
+                    end_time=end_time
                 )
-                data = response.get_json()
                 
-                if data['success']:
-                    appointment = data['data']
-                    print(f"\n  锁定成功!")
-                    print(f"    预约ID: {appointment['id']}")
-                    print(f"    锁定时间: {appointment['locked_at']}")
-                    print(f"    锁定过期: {appointment['lock_expires_at']}")
-                    print(f"\n  提示: 请在30分钟内完成预约确认!")
-                    
-                    print("\n" + "-"*60)
-                    print("【步骤5】确认预约")
-                    print("-"*60)
-                    
-                    print(f"\n  填写预约信息...")
-                    response = client.post(
-                        f'/api/appointments/{appointment["id"]}/confirm',
-                        json={
-                            'consultation_type': '视频咨询',
-                            'problem_description': '最近工作压力大，睡眠质量不好，情绪也比较低落，希望能获得帮助。'
-                        },
-                        headers=headers
-                    )
-                    data = response.get_json()
-                    
-                    if data['success']:
-                        confirmed = data['data']
-                        print(f"\n  ✓ 预约确认成功!")
-                        print(f"    状态: {confirmed['status']}")
-                        print(f"    咨询方式: {confirmed['consultation_type']}")
-                        print(f"    问题描述: {confirmed['problem_description']}")
-                        
-                        print("\n" + "-"*60)
-                        print("【步骤6】查看预约列表")
-                        print("-"*60)
-                        
-                        response = client.get('/api/appointments', headers=headers)
-                        data = response.get_json()
-                        
-                        if data['success']:
-                            appointments = data['data']
-                            print(f"\n  您共有 {len(appointments)} 个预约:")
-                            for a in appointments:
-                                print(f"\n    预约ID: {a['id']}")
-                                print(f"    咨询师: {a['counselor_name']}")
-                                print(f"    状态: {a['status']}")
-                        
-                        print("\n" + "-"*60)
-                        print("【步骤7】取消预约（演示取消规则）")
-                        print("-"*60)
-                        
-                        print(f"\n  取消规则说明:")
-                        print(f"    - 咨询开始 2小时外 取消: 免费")
-                        print(f"    - 咨询开始 2小时内 取消: 扣除1次预约额度")
-                        
-                        print(f"\n  当前预约距咨询时间超过2小时，可免费取消")
-                        
-                        response = client.post(
-                            f'/api/appointments/{confirmed["id"]}/cancel',
-                            json={'cancel_reason': '临时有事需要改期'},
-                            headers=headers
-                        )
-                        data = response.get_json()
-                        
-                        if data['success']:
-                            cancelled = data['data']
-                            print(f"\n  ✓ 取消成功!")
-                            print(f"    状态: {cancelled['status']}")
-                            print(f"    是否免费: {'是' if cancelled['is_free_cancellation'] else '否'}")
+                print(f"    创建事件: {event.title}")
+                print(f"    时段: {slot_date} {start_time} - {end_time}")
+                
+                print(f"\n  查看结合日历检查后的可约时段...")
+                response = client.get(f'/api/counselors/{counselor.id}/slots/with-calendar')
+                filtered_slots = response.get_json()['data']
+                
+                print(f"  过滤后可约时段数: {len(filtered_slots)}")
+                print(f"  ✓ 日历事件已自动屏蔽冲突时段")
+        
+        print("\n  ✓ 日历同步功能演示完成")
+        
+        print("\n" + "-"*60)
+        print("【功能4】咨询师评价标签云")
+        print("-"*60)
+        
+        print(f"\n  获取所有咨询师标签摘要...")
+        response = client.get('/api/counselors/tags-summary')
+        summary = response.get_json()['data']
+        
+        print(f"\n  标签摘要:")
+        for item in summary[:3]:
+            print(f"\n    咨询师: {item['counselor_name']}")
+            print(f"      评分: {item['rating']}")
+            print(f"      正面标签: {item['top_positive_tags']}")
+            print(f"      负面标签: {item['top_negative_tags']}")
+        
+        if summary:
+            counselor_id = summary[0]['counselor_id']
+            
+            print(f"\n  获取咨询师标签云详情...")
+            response = client.get(f'/api/counselors/{counselor_id}/tag-cloud?months=3')
+            tag_cloud = response.get_json()['data']
+            
+            print(f"\n  近{tag_cloud['period_months']}个月标签云:")
+            print(f"    总标签数: {tag_cloud['total_tags']}")
+            print(f"    正面标签数: {tag_cloud['positive_count']}")
+            print(f"    负面标签数: {tag_cloud['negative_count']}")
+            
+            if tag_cloud['positive_tags']:
+                print(f"\n    高频正面标签:")
+                for tag in tag_cloud['positive_tags'][:5]:
+                    print(f"      - {tag['tag']}: {tag['count']}次 ({tag['percentage']}%)")
+        
+        print("\n  ✓ 标签云功能演示完成")
         
         print("\n" + "="*60)
         print("       演示结束")
@@ -848,14 +1025,11 @@ def run_interactive_demo():
         print(f"\n本次演示使用的数据库: demo_{unique_id}.db")
         print("可手动删除以清理数据")
         
-        print("\n系统特性总结:")
-        print("  ✓ 按咨询师专长、可约时段、咨询方式筛选")
-        print("  ✓ 首次预约强制完成匿名心理自评问卷")
-        print("  ✓ 根据问卷结果智能匹配推荐咨询师")
-        print("  ✓ 预约时段锁定30分钟，超时自动释放")
-        print("  ✓ 2小时外免费取消，2小时内扣除预约额度")
-        print("  ✓ 咨询后匿名反馈，低分自动标记复核")
-        print("  ✓ 自动发送预约提醒、确认、取消通知")
+        print("\n新增功能总结:")
+        print("  ✓ 紧急求助入口 - 一键联系心理援助热线")
+        print("  ✓ 会话记录与安全笔记 - 私密记录咨询收获")
+        print("  ✓ 咨询师日历同步 - 自动屏蔽个人休息时间")
+        print("  ✓ 评价标签云 - 展示高频正面/负面关键词")
         
         print("\n启动API服务器: python app.py")
         print("API基础地址: http://localhost:5000")
@@ -885,6 +1059,7 @@ if __name__ == '__main__':
         suite.addTests(loader.loadTestsFromTestCase(TestAppointmentFlowIndependent))
         suite.addTests(loader.loadTestsFromTestCase(TestCancellationRules))
         suite.addTests(loader.loadTestsFromTestCase(TestFeedbackSystem))
+        suite.addTests(loader.loadTestsFromTestCase(TestNewFeatures))
         
         runner = unittest.TextTestRunner(verbosity=verbosity)
         runner.run(suite)

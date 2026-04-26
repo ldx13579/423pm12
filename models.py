@@ -283,4 +283,168 @@ class Notification(db.Model):
         }
 
 
+class CalendarEventType(Enum):
+    PERSONAL_BREAK = 'personal_break'
+    VACATION = 'vacation'
+    MEETING = 'meeting'
+    OTHER = 'other'
+
+
+class CalendarEvent(db.Model):
+    """咨询师日历事件模型 - 用于屏蔽时段"""
+    __tablename__ = 'calendar_events'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    counselor_id = db.Column(db.Integer, db.ForeignKey('counselors.id'), nullable=False)
+    
+    event_type = db.Column(SQLEnum(CalendarEventType), default=CalendarEventType.PERSONAL_BREAK)
+    title = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    
+    date = db.Column(db.Date, nullable=False)
+    start_time = db.Column(db.Time, nullable=False)
+    end_time = db.Column(db.Time, nullable=False)
+    
+    is_recurring = db.Column(db.Boolean, default=False)
+    recurrence_rule = db.Column(db.String(100), nullable=True)
+    recurrence_end_date = db.Column(db.Date, nullable=True)
+    
+    is_active = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    counselor = db.relationship('Counselor', backref='calendar_events', lazy=True)
+    
+    def overlaps_with(self, check_date, check_start, check_end):
+        """检查是否与指定时段重叠"""
+        if self.date != check_date:
+            return False
+        return not (check_end <= self.start_time or check_start >= self.end_time)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'counselor_id': self.counselor_id,
+            'event_type': self.event_type.value,
+            'title': self.title,
+            'description': self.description,
+            'date': self.date.isoformat(),
+            'start_time': self.start_time.isoformat(),
+            'end_time': self.end_time.isoformat(),
+            'is_recurring': self.is_recurring,
+            'is_active': self.is_active
+        }
+
+
+class CrisisCallLog(db.Model):
+    """紧急求助记录模型"""
+    __tablename__ = 'crisis_call_logs'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    
+    phone = db.Column(db.String(20), nullable=False)
+    hotline_name = db.Column(db.String(100), nullable=False)
+    hotline_phone = db.Column(db.String(20), nullable=False)
+    
+    call_time = db.Column(db.DateTime, default=datetime.utcnow)
+    user_remark = db.Column(db.Text, nullable=True)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    user = db.relationship('User', backref='crisis_calls', lazy=True)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'user_id': self.user_id,
+            'phone': self.phone,
+            'hotline_name': self.hotline_name,
+            'hotline_phone': self.hotline_phone,
+            'call_time': self.call_time.isoformat(),
+            'user_remark': self.user_remark
+        }
+
+
+class SessionNote(db.Model):
+    """会话记录与安全笔记模型"""
+    __tablename__ = 'session_notes'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
+    appointment_id = db.Column(db.Integer, db.ForeignKey('appointments.id'), nullable=True)
+    counselor_id = db.Column(db.Integer, db.ForeignKey('counselors.id'), nullable=True)
+    
+    key_insights = db.Column(db.Text, nullable=True)
+    action_items = db.Column(db.Text, nullable=True)
+    next_session_goals = db.Column(db.Text, nullable=True)
+    personal_reflections = db.Column(db.Text, nullable=True)
+    
+    mood_before = db.Column(db.Integer, nullable=True)
+    mood_after = db.Column(db.Integer, nullable=True)
+    
+    is_private = db.Column(db.Boolean, default=True)
+    is_encrypted = db.Column(db.Boolean, default=False)
+    encryption_iv = db.Column(db.String(100), nullable=True)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    
+    user = db.relationship('User', backref='session_notes', lazy=True)
+    appointment = db.relationship('Appointment', backref='session_note', uselist=False, lazy=True)
+    counselor = db.relationship('Counselor', backref='session_notes', lazy=True)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'user_id': self.user_id,
+            'appointment_id': self.appointment_id,
+            'counselor_id': self.counselor_id,
+            'key_insights': self.key_insights,
+            'action_items': self.action_items,
+            'next_session_goals': self.next_session_goals,
+            'personal_reflections': self.personal_reflections,
+            'mood_before': self.mood_before,
+            'mood_after': self.mood_after,
+            'is_private': self.is_private,
+            'is_encrypted': self.is_encrypted,
+            'created_at': self.created_at.isoformat(),
+            'updated_at': self.updated_at.isoformat()
+        }
+
+
+class FeedbackTagType(Enum):
+    POSITIVE = 'positive'
+    NEGATIVE = 'negative'
+
+
+class FeedbackTag(db.Model):
+    """评价标签模型"""
+    __tablename__ = 'feedback_tags'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    feedback_id = db.Column(db.Integer, db.ForeignKey('feedbacks.id'), nullable=False)
+    counselor_id = db.Column(db.Integer, db.ForeignKey('counselors.id'), nullable=False)
+    
+    tag = db.Column(db.String(50), nullable=False)
+    tag_type = db.Column(SQLEnum(FeedbackTagType), nullable=False)
+    frequency = db.Column(db.Integer, default=1)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    feedback = db.relationship('Feedback', backref='tags', lazy=True)
+    counselor = db.relationship('Counselor', backref='feedback_tags', lazy=True)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'feedback_id': self.feedback_id,
+            'counselor_id': self.counselor_id,
+            'tag': self.tag,
+            'tag_type': self.tag_type.value,
+            'frequency': self.frequency,
+            'created_at': self.created_at.isoformat()
+        }
+
+
 from services.appointments import AppointmentsService
