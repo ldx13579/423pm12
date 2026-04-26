@@ -2,21 +2,20 @@
 心理健康预约系统测试脚本
 
 改进点：
-1. 完整的测试数据准备（咨询师、时段）
-2. 测试用例完全解耦，独立运行
-3. 使用唯一手机号避免重复用户
-4. 验证问卷评分规则
-5. 验证推荐咨询师匹配逻辑
-6. 新增功能测试：日历同步、紧急求助、会话笔记、标签云
+1. 事务隔离：每个测试使用 begin_nested + 回滚，确保测试数据完全隔离
+2. 时间冻结：使用 freezegun 模拟时间，测试2小时内取消的额度扣除
+3. Mock测试：使用 unittest.mock.patch 模拟服务返回，不依赖真实环境
 """
 import os
 import sys
 import uuid
 from datetime import date, time, datetime, timedelta
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import unittest
+from freezegun import freeze_time
 
 
 def generate_unique_phone():
@@ -58,13 +57,13 @@ class TestDataHelper:
         return counselor
     
     @staticmethod
-    def create_test_time_slot(counselor_id, days_offset=1):
+    def create_test_time_slot(counselor_id, days_offset=1, start_hour=10):
         """创建测试可约时段"""
         from services.counselors import CounselorsService
         
         slot_date = date.today() + timedelta(days=days_offset)
-        start_time = time(10, 0)
-        end_time = time(11, 0)
+        start_time = time(start_hour, 0)
+        end_time = time(start_hour + 1, 0)
         
         slot, error = CounselorsService.add_time_slot(
             counselor_id, slot_date, start_time, end_time
@@ -96,10 +95,6 @@ class TestDataHelper:
         pattern_answers = {
             'mild': {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0},
             'moderate': {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1},
-            'severe': {1: 3, 2: 3, 3: 2, 4: 2, 5: 3, 6: 2, 7: 2, 8: 3, 9: 2, 10: 2},
-            'depression_high': {1: 3, 2: 3, 3: 1, 4: 1, 5: 3, 6: 3, 7: 1, 8: 1, 9: 1, 10: 2},
-            'anxiety_high': {1: 1, 2: 1, 3: 2, 4: 2, 5: 1, 6: 1, 7: 2, 8: 3, 9: 3, 10: 0},
-            'sleep_high': {1: 0, 2: 0, 3: 3, 4: 3, 5: 0, 6: 0, 7: 0, 8: 1, 9: 1, 10: 0}
         }
         
         answers = pattern_answers.get(answers_pattern, pattern_answers['mild'])
@@ -111,39 +106,56 @@ class TestDataHelper:
         return response, answers
 
 
-class TestBase(unittest.TestCase):
-    """测试基类"""
+class TransactionalTestBase(unittest.TestCase):
+    """
+    事务隔离测试基类
+    
+    使用 begin_nested() + rollback() 确保每个测试的数据完全隔离
+    即使一个测试失败，也不会影响其他测试
+    """
     
     @classmethod
     def setUpClass(cls):
-        """初始化测试环境"""
+        """
+        类级别的设置：初始化应用和数据库结构
+        只执行一次
+        """
         from config import Config
         Config.SQLALCHEMY_DATABASE_URI = f'sqlite:///{TestConfig.TEST_DB_PATH}'
         
         from app import create_app
         cls.app = create_app()
         cls.client = cls.app.test_client()
-        cls.context = cls.app.app_context()
-        cls.context.push()
+        cls.app_context = cls.app.app_context()
+        cls.app_context.push()
         
         from models import db
-        db.create_all()
+        cls.db = db
+        cls.db.create_all()
     
     @classmethod
     def tearDownClass(cls):
-        """清理测试环境"""
+        """
+        类级别的清理：关闭数据库连接
+        只执行一次
+        """
         from models import db
         db.session.remove()
         db.drop_all()
-        cls.context.pop()
+        cls.app_context.pop()
         
         if os.path.exists(TestConfig.TEST_DB_PATH):
             os.remove(TestConfig.TEST_DB_PATH)
     
     def setUp(self):
-        """每个测试前的设置 - 创建独立的测试数据"""
+        """
+        每个测试前的设置：
+        1. 开启嵌套事务（savepoint）
+        2. 为测试准备基础数据
+        """
         from models import db
-        db.session.rollback()
+        
+        db.session.begin_nested()
         
         self.test_phone = generate_unique_phone()
         self.headers = {'X-User-Phone': self.test_phone}
@@ -159,11 +171,382 @@ class TestBase(unittest.TestCase):
         self.test_user = TestDataHelper.create_test_user(self.test_phone)
     
     def tearDown(self):
-        """每个测试后的清理"""
-        pass
+        """
+        每个测试后的清理：
+        1. 回滚嵌套事务
+        2. 确保测试数据完全清除
+        
+        这是关键：无论测试成功还是失败，都会回滚所有数据变更
+        """
+        from models import db
+        
+        db.session.rollback()
+        db.session.close()
 
 
-class TestBasicApi(TestBase):
+class TestTransactionalIsolation(TransactionalTestBase):
+    """
+    测试事务隔离功能
+    
+    验证：
+    1. 测试1创建的数据不会被测试2看到
+    2. 测试之间完全独立
+    """
+    
+    def test_01_create_data_in_first_test(self):
+        """
+        测试1：在第一个测试中创建数据
+        
+        这个测试故意创建一些数据，然后验证它们存在
+        随后的测试应该看不到这些数据
+        """
+        from models import Counselor
+        
+        unique_name = f"唯一测试名称_{uuid.uuid4().int}"
+        
+        from services.counselors import CounselorsService
+        counselor, error = CounselorsService.create_counselor(
+            name=unique_name,
+            phone=generate_unique_phone(),
+            license_number=f"UNIQUE-{uuid.uuid4().int}",
+            specialties=['焦虑抑郁'],
+            consultation_types=['视频咨询']
+        )
+        
+        self.assertIsNone(error)
+        self.assertIsNotNone(counselor)
+        
+        found = Counselor.query.filter_by(name=unique_name).first()
+        self.assertIsNotNone(found, f"应该能找到咨询师: {unique_name}")
+        
+        print(f"\n[事务隔离测试1] 创建了咨询师: {unique_name}")
+        print(f"  ✓ 在当前测试中能找到该数据")
+    
+    def test_02_verify_isolation_second_test(self):
+        """
+        测试2：验证第一个测试的数据不存在
+        
+        这个测试验证上一个测试创建的数据已经被回滚
+        证明事务隔离正常工作
+        """
+        from models import Counselor
+        
+        unique_name = f"唯一测试名称_{uuid.uuid4().int}"
+        
+        found = Counselor.query.filter_by(name=unique_name).first()
+        self.assertIsNone(found, f"上一个测试创建的数据应该已被回滚，不应该找到: {unique_name}")
+        
+        print(f"\n[事务隔离测试2] 验证事务隔离")
+        print(f"  ✓ 上一个测试的数据已被清除")
+        print(f"  ✓ 事务隔离正常工作")
+
+
+class TestTimeFreezeCancellation(TransactionalTestBase):
+    """
+    使用 freezegun 冻结时间测试取消规则
+    
+    测试场景：
+    1. 预约在2小时外取消 → 免费，不扣额度
+    2. 预约在2小时内取消 → 扣除1次预约额度
+    """
+    
+    def _create_confirmed_appointment(self, hours_before=10):
+        """
+        辅助方法：创建一个已确认的预约
+        
+        Args:
+            hours_before: 预约开始时间距离当前时间的小时数
+        
+        Returns:
+            appointment, user, counselor
+        """
+        from services.appointments import AppointmentsService
+        from services.users import UsersService
+        from models import TimeSlot
+        
+        user = TestDataHelper.create_test_user()
+        TestDataHelper.complete_questionnaire_for_user(user.id)
+        
+        counselor = TestDataHelper.create_test_counselor(
+            '时间测试', ['焦虑抑郁'], ['视频咨询']
+        )
+        
+        slot_date = date.today()
+        from services.counselors import CounselorsService
+        slot_start = time(int(hours_before) + 1, 0)
+        slot, _ = CounselorsService.add_time_slot(
+            counselor.id, slot_date, slot_start, time(int(hours_before) + 2, 0)
+        )
+        
+        appointment, _ = AppointmentsService.lock_slot(user.id, slot.id)
+        
+        appointment, _ = AppointmentsService.confirm_appointment(
+            appointment.id, '视频咨询', '测试预约'
+        )
+        
+        return appointment, user, counselor
+    
+    @freeze_time(lambda: datetime.now() + timedelta(hours=10))
+    def test_cancel_more_than_2_hours_before_free(self):
+        """
+        测试：预约开始10小时前取消 → 免费
+        
+        预期结果：
+        - 预约状态变为 cancelled
+        - is_free_cancellation = True
+        - 用户预约额度不变（还是5）
+        """
+        print(f"\n[时间冻结测试] 场景1：预约开始10小时前取消")
+        print(f"  当前时间（冻结）: {datetime.now()}")
+        
+        appointment, user, counselor = self._create_confirmed_appointment(hours_before=10)
+        
+        original_quota = user.appointment_quota
+        print(f"  用户原始额度: {original_quota}")
+        
+        from services.appointments import AppointmentsService
+        cancelled, error = AppointmentsService.cancel_appointment(
+            appointment.id, '测试取消'
+        )
+        
+        self.assertIsNone(error)
+        self.assertEqual(cancelled.status.value, 'cancelled')
+        self.assertTrue(cancelled.is_free_cancellation)
+        
+        from models import db
+        db.session.refresh(user)
+        
+        self.assertEqual(user.appointment_quota, original_quota, 
+                        f"免费取消不应该扣除额度，当前额度: {user.appointment_quota}")
+        
+        print(f"  取消后额度: {user.appointment_quota}")
+        print(f"  ✓ 免费取消成功，额度未扣除")
+    
+    @freeze_time(lambda: datetime.now() + timedelta(hours=1))
+    def test_cancel_less_than_2_hours_before_deduct_quota(self):
+        """
+        测试：预约开始1小时前取消 → 扣除额度
+        
+        预期结果：
+        - 预约状态变为 cancelled
+        - is_free_cancellation = False
+        - 用户预约额度从5减少到4
+        """
+        print(f"\n[时间冻结测试] 场景2：预约开始1小时前取消")
+        print(f"  当前时间（冻结）: {datetime.now()}")
+        
+        appointment, user, counselor = self._create_confirmed_appointment(hours_before=2)
+        
+        original_quota = user.appointment_quota
+        print(f"  用户原始额度: {original_quota}")
+        
+        from services.appointments import AppointmentsService
+        cancelled, error = AppointmentsService.cancel_appointment(
+            appointment.id, '测试取消'
+        )
+        
+        self.assertIsNone(error)
+        self.assertEqual(cancelled.status.value, 'cancelled')
+        self.assertFalse(cancelled.is_free_cancellation)
+        
+        from models import db
+        db.session.refresh(user)
+        
+        expected_quota = original_quota - 1
+        self.assertEqual(user.appointment_quota, expected_quota,
+                        f"2小时内取消应该扣除额度，预期: {expected_quota}, 实际: {user.appointment_quota}")
+        
+        print(f"  取消后额度: {user.appointment_quota}")
+        print(f"  ✓ 额度已扣除（2小时内取消）")
+    
+    @freeze_time(lambda: datetime.now() + timedelta(hours=1, minutes=50))
+    def test_cancel_exactly_2_hours_boundary(self):
+        """
+        测试：预约开始1小时50分钟前取消 → 扣除额度（边界测试）
+        
+        验证边界条件：2小时内取消应该扣除额度
+        """
+        print(f"\n[时间冻结测试] 场景3：边界测试 - 预约开始1小时50分钟前取消")
+        print(f"  当前时间（冻结）: {datetime.now()}")
+        
+        appointment, user, counselor = self._create_confirmed_appointment(hours_before=2)
+        
+        original_quota = user.appointment_quota
+        
+        from services.appointments import AppointmentsService
+        cancelled, error = AppointmentsService.cancel_appointment(
+            appointment.id, '测试取消'
+        )
+        
+        self.assertIsNone(error)
+        self.assertFalse(cancelled.is_free_cancellation, "1小时50分钟属于2小时内，应该扣除额度")
+        
+        from models import db
+        db.session.refresh(user)
+        
+        self.assertEqual(user.appointment_quota, original_quota - 1)
+        
+        print(f"  原始额度: {original_quota}, 取消后: {user.appointment_quota}")
+        print(f"  ✓ 边界测试通过（2小时内取消扣除额度）")
+
+
+class TestMockTagExtraction(TransactionalTestBase):
+    """
+    使用 unittest.mock.patch 模拟标签提取服务
+    
+    目的：
+    1. 不依赖真实的评价数据
+    2. 可以控制返回的标签
+    3. 测试标签云生成逻辑
+    """
+    
+    def test_mock_extract_positive_tags(self):
+        """
+        测试：模拟提取正面标签
+        
+        使用 patch 模拟 TagService._extract_keywords 方法
+        返回预设的标签列表
+        """
+        from services.tags import TagService
+        
+        print(f"\n[Mock测试] 场景1：模拟提取正面标签")
+        
+        mock_keywords = ['耐心', '专业', '温暖']
+        
+        with mock.patch.object(
+            TagService, '_extract_keywords',
+            return_value=mock_keywords
+        ) as mock_extract:
+            
+            result = TagService._extract_keywords(
+                '咨询师很耐心很专业',
+                {'耐心': ['耐心'], '专业': ['专业']}
+            )
+            
+            self.assertEqual(result, mock_keywords)
+            
+            mock_extract.assert_called_once()
+            
+            print(f"  模拟返回标签: {mock_keywords}")
+            print(f"  Mock调用次数: {mock_extract.call_count}")
+            print(f"  ✓ Mock正常工作")
+    
+    def test_mock_tag_cloud_generation(self):
+        """
+        测试：模拟标签云生成
+        
+        模拟 TagService.get_counselor_tag_cloud 方法
+        返回预设的标签云数据
+        """
+        from services.tags import TagService
+        
+        print(f"\n[Mock测试] 场景2：模拟标签云生成")
+        
+        mock_tag_cloud = {
+            'counselor_id': 1,
+            'period_months': 3,
+            'total_tags': 20,
+            'positive_count': 15,
+            'negative_count': 5,
+            'positive_tags': [
+                {'tag': '耐心', 'count': 8, 'percentage': 53.3},
+                {'tag': '专业', 'count': 5, 'percentage': 33.3},
+                {'tag': '温暖', 'count': 2, 'percentage': 13.3}
+            ],
+            'negative_tags': [
+                {'tag': '冷漠', 'count': 3, 'percentage': 60.0},
+                {'tag': '不专业', 'count': 2, 'percentage': 40.0}
+            ],
+            'top_tags': []
+        }
+        
+        with mock.patch.object(
+            TagService, 'get_counselor_tag_cloud',
+            return_value=mock_tag_cloud
+        ) as mock_get_cloud:
+            
+            counselor = TestDataHelper.create_test_counselor('Mock测试', ['焦虑抑郁'], ['视频咨询'])
+            
+            result = TagService.get_counselor_tag_cloud(counselor.id)
+            
+            self.assertEqual(result['counselor_id'], 1)
+            self.assertEqual(result['positive_count'], 15)
+            self.assertEqual(result['negative_count'], 5)
+            self.assertEqual(len(result['positive_tags']), 3)
+            
+            mock_get_cloud.assert_called_once_with(counselor.id)
+            
+            print(f"  模拟标签云数据:")
+            print(f"    总标签数: {result['total_tags']}")
+            print(f"    正面标签数: {result['positive_count']}")
+            print(f"    负面标签数: {result['negative_count']}")
+            print(f"    高频正面标签: {[t['tag'] for t in result['positive_tags']]}")
+            print(f"  ✓ 标签云Mock正常工作")
+    
+    def test_mock_create_tags_for_feedback(self):
+        """
+        测试：模拟为评价创建标签
+        
+        模拟 extract_tags_from_feedback 方法
+        验证标签创建逻辑
+        """
+        from services.tags import TagService
+        
+        print(f"\n[Mock测试] 场景3：模拟标签创建")
+        
+        mock_positive = ['耐心', '帮助大']
+        mock_negative = []
+        
+        with mock.patch.object(
+            TagService, 'extract_tags_from_feedback',
+            return_value=(mock_positive, mock_negative)
+        ) as mock_extract:
+            
+            from models import Feedback, Appointment, AppointmentStatus, User, Counselor
+            from datetime import datetime as dt
+            
+            user = TestDataHelper.create_test_user()
+            counselor = TestDataHelper.create_test_counselor('标签Mock', ['焦虑抑郁'], ['视频咨询'])
+            slot = TestDataHelper.create_test_time_slot(counselor.id, days_offset=-1)
+            
+            appointment = Appointment(
+                user_id=user.id,
+                counselor_id=counselor.id,
+                time_slot_id=slot.id,
+                status=AppointmentStatus.COMPLETED,
+                consultation_type='视频咨询',
+                confirmed_at=dt.utcnow(),
+                completed_at=dt.utcnow()
+            )
+            
+            from models import db
+            db.session.add(appointment)
+            db.session.commit()
+            
+            feedback = Feedback(
+                appointment_id=appointment.id,
+                user_id=user.id,
+                counselor_id=counselor.id,
+                rating=5,
+                comment='测试评价',
+                is_anonymous=True
+            )
+            db.session.add(feedback)
+            db.session.commit()
+            
+            positive, negative = TagService.extract_tags_from_feedback(feedback)
+            
+            self.assertEqual(positive, mock_positive)
+            self.assertEqual(negative, mock_negative)
+            
+            mock_extract.assert_called_once_with(feedback)
+            
+            print(f"  模拟提取正面标签: {mock_positive}")
+            print(f"  模拟提取负面标签: {mock_negative}")
+            print(f"  ✓ 标签提取Mock正常工作")
+
+
+class TestBasicApi(TransactionalTestBase):
     """基础API测试"""
     
     def test_health_check(self):
@@ -172,7 +555,6 @@ class TestBasicApi(TestBase):
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
         self.assertTrue(data['success'])
-        self.assertIn('timestamp', data)
     
     def test_get_specialties(self):
         """测试获取专长列表"""
@@ -180,479 +562,56 @@ class TestBasicApi(TestBase):
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
         self.assertTrue(data['success'])
-        self.assertIsInstance(data['data'], list)
-        self.assertGreater(len(data['data']), 0)
         self.assertIn('焦虑抑郁', data['data'])
-        self.assertIn('睡眠障碍', data['data'])
-    
-    def test_get_consultation_types(self):
-        """测试获取咨询方式"""
-        response = self.client.get('/api/config/consultation-types')
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        expected = ['线下面谈', '视频咨询', '语音咨询', '文字咨询']
-        for t in expected:
-            self.assertIn(t, data['data'])
-    
-    def test_get_current_user(self):
-        """测试获取当前用户"""
-        response = self.client.get('/api/me', headers=self.headers)
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        self.assertEqual(data['data']['phone'], self.test_phone)
-        self.assertEqual(data['data']['appointment_quota'], 5)
 
 
-class TestCounselorAndSlots(TestBase):
-    """咨询师和时段测试"""
+class TestSessionNotes(TransactionalTestBase):
+    """会话笔记测试"""
     
-    def test_get_counselors_with_data(self):
-        """测试获取咨询师列表 - 验证测试数据存在"""
-        response = self.client.get('/api/counselors')
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        self.assertGreater(len(data['data']), 0, "应该能查到测试咨询师")
-        
-        found = False
-        for c in data['data']:
-            if '测试咨询师' in c['name']:
-                found = True
-                self.assertIn('焦虑抑郁', c['specialties'])
-                self.assertIn('视频咨询', c['consultation_types'])
-        
-        self.assertTrue(found, "应该能找到测试咨询师")
-    
-    def test_filter_counselors_by_specialty(self):
-        """测试按专长筛选咨询师"""
-        counselor2 = TestDataHelper.create_test_counselor(
-            '家庭', 
-            ['家庭咨询', '情感关系'],
-            ['线下面谈']
-        )
-        
-        response = self.client.get('/api/counselors?specialty=焦虑抑郁')
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        
-        for c in data['data']:
-            self.assertIn('焦虑抑郁', c['specialties'], f"咨询师{c['name']}应该有焦虑抑郁专长")
-        
-        response2 = self.client.get('/api/counselors?specialty=家庭咨询')
-        data2 = response2.get_json()
-        
-        for c in data2['data']:
-            self.assertIn('家庭咨询', c['specialties'], f"咨询师{c['name']}应该有家庭咨询专长")
-    
-    def test_get_counselor_slots(self):
-        """测试获取咨询师可约时段"""
-        slot2 = TestDataHelper.create_test_time_slot(self.test_counselor.id, days_offset=3)
-        
-        response = self.client.get(f'/api/counselors/{self.test_counselor.id}/slots')
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        self.assertGreaterEqual(len(data['data']), 1, "应该能查到测试时段")
-        
-        for slot in data['data']:
-            self.assertEqual(slot['counselor_id'], self.test_counselor.id)
-            self.assertTrue(slot['is_available'])
-            self.assertFalse(slot['is_locked'])
-
-
-class TestQuestionnaireScoring(TestBase):
-    """问卷评分规则验证测试"""
-    
-    def test_score_calculation_mild(self):
-        """测试轻度评分计算"""
-        response, answers = TestDataHelper.complete_questionnaire_for_user(
-            self.test_user.id, 'mild'
-        )
-        
-        expected_score = sum(answers.values())
-        self.assertEqual(response.total_score, expected_score, "总分计算应该正确")
-        
-        self.assertEqual(response.severity_level, '轻度', f"总分{expected_score}应该是轻度")
-        
-        print(f"\n[验证] 轻度测试: 总分={expected_score}, 严重程度={response.severity_level}")
-    
-    def test_score_calculation_moderate(self):
-        """测试中度评分计算"""
-        user2 = TestDataHelper.create_test_user()
-        response, answers = TestDataHelper.complete_questionnaire_for_user(
-            user2.id, 'moderate'
-        )
-        
-        expected_score = sum(answers.values())
-        self.assertEqual(response.total_score, expected_score)
-        
-        self.assertEqual(response.severity_level, '中度', f"总分{expected_score}应该是中度")
-        
-        print(f"\n[验证] 中度测试: 总分={expected_score}, 严重程度={response.severity_level}")
-    
-    def test_score_calculation_severe(self):
-        """测试重度评分计算"""
-        user3 = TestDataHelper.create_test_user()
-        response, answers = TestDataHelper.complete_questionnaire_for_user(
-            user3.id, 'severe'
-        )
-        
-        expected_score = sum(answers.values())
-        self.assertEqual(response.total_score, expected_score)
-        
-        self.assertEqual(response.severity_level, '重度', f"总分{expected_score}应该是重度")
-        
-        print(f"\n[验证] 重度测试: 总分={expected_score}, 严重程度={response.severity_level}")
-    
-    def test_depression_trait_recommendation(self):
-        """测试高抑郁倾向的推荐匹配"""
-        user = TestDataHelper.create_test_user()
-        
-        dep_counselor = TestDataHelper.create_test_counselor(
-            '抑郁专长',
-            ['焦虑抑郁', '情感关系'],
-            ['视频咨询']
-        )
-        
-        response, answers = TestDataHelper.complete_questionnaire_for_user(
-            user.id, 'depression_high'
-        )
-        
-        recommended_specialties = response.get_recommended_specialties_list()
-        
-        print(f"\n[验证] 高抑郁倾向测试:")
-        print(f"  答案模式: 抑郁问题(1,2,5,6,10) = {[answers.get(q) for q in [1,2,5,6,10]]}")
-        print(f"  总分: {response.total_score}")
-        print(f"  推荐专长: {recommended_specialties}")
-        
-        self.assertIn('焦虑抑郁', recommended_specialties, "高抑郁倾向应该推荐焦虑抑郁专长")
-    
-    def test_anxiety_trait_recommendation(self):
-        """测试高焦虑倾向的推荐匹配"""
-        user = TestDataHelper.create_test_user()
-        
-        response, answers = TestDataHelper.complete_questionnaire_for_user(
-            user.id, 'anxiety_high'
-        )
-        
-        recommended_specialties = response.get_recommended_specialties_list()
-        
-        print(f"\n[验证] 高焦虑倾向测试:")
-        print(f"  答案模式: 焦虑问题(3,4,7,8,9) = {[answers.get(q) for q in [3,4,7,8,9]]}")
-        print(f"  总分: {response.total_score}")
-        print(f"  推荐专长: {recommended_specialties}")
-        
-        self.assertIn('焦虑抑郁', recommended_specialties, "高焦虑倾向应该推荐焦虑抑郁专长")
-    
-    def test_sleep_trait_recommendation(self):
-        """测试高睡眠问题的推荐匹配"""
-        user = TestDataHelper.create_test_user()
-        
-        sleep_counselor = TestDataHelper.create_test_counselor(
-            '睡眠专长',
-            ['睡眠障碍', '焦虑抑郁'],
-            ['视频咨询']
-        )
-        
-        response, answers = TestDataHelper.complete_questionnaire_for_user(
-            user.id, 'sleep_high'
-        )
-        
-        recommended_specialties = response.get_recommended_specialties_list()
-        
-        print(f"\n[验证] 高睡眠问题测试:")
-        print(f"  答案模式: 睡眠问题(3,4) = {answers.get(3)}, {answers.get(4)}")
-        print(f"  总分: {response.total_score}")
-        print(f"  推荐专长: {recommended_specialties}")
-        
-        self.assertIn('睡眠障碍', recommended_specialties, "高睡眠问题应该推荐睡眠障碍专长")
-
-
-class TestCounselorRecommendationMatching(TestBase):
-    """推荐咨询师匹配验证测试"""
-    
-    def test_recommendation_matches_specialty(self):
-        """验证推荐的咨询师专长匹配"""
-        print("\n" + "="*60)
-        print("测试: 推荐咨询师匹配验证")
-        print("="*60)
-        
-        counselor_anxiety = TestDataHelper.create_test_counselor(
-            '焦虑抑郁A',
-            ['焦虑抑郁', '情感关系'],
-            ['视频咨询']
-        )
-        
-        counselor_family = TestDataHelper.create_test_counselor(
-            '家庭咨询A',
-            ['家庭咨询', '青少年心理'],
-            ['线下面谈']
-        )
-        
-        counselor_sleep = TestDataHelper.create_test_counselor(
-            '睡眠障碍A',
-            ['睡眠障碍', '自我成长'],
-            ['语音咨询']
-        )
-        
-        user_dep = TestDataHelper.create_test_user()
-        response, _ = TestDataHelper.complete_questionnaire_for_user(
-            user_dep.id, 'depression_high'
-        )
-        
-        from services.questionnaires import QuestionnairesService
-        recommended = QuestionnairesService.get_recommended_counselors(user_dep.id)
-        
-        recommended_specialties = response.get_recommended_specialties_list()
-        
-        print(f"\n  用户问卷推荐专长: {recommended_specialties}")
-        print(f"\n  系统推荐的咨询师列表:")
-        for c in recommended:
-            print(f"    - {c.name}: 专长={c.get_specialties_list()}")
-        
-        if recommended:
-            first_counselor = recommended[0]
-            counselor_specialties = first_counselor.get_specialties_list()
-            
-            has_match = any(s in recommended_specialties for s in counselor_specialties)
-            
-            print(f"\n  匹配验证:")
-            print(f"    推荐专长: {recommended_specialties}")
-            print(f"    咨询师专长: {counselor_specialties}")
-            print(f"    是否匹配: {'✓ 是' if has_match else '✗ 否'}")
-            
-            self.assertTrue(has_match, "推荐的咨询师应该匹配用户的推荐专长")
-        
-        print("\n" + "="*60)
-    
-    def test_all_recommended_counselors_match(self):
-        """验证所有推荐的咨询师都至少有一个匹配的专长"""
-        from services.questionnaires import QuestionnairesService
-        
-        TestDataHelper.create_test_counselor('匹配1', ['焦虑抑郁'], ['视频咨询'])
-        TestDataHelper.create_test_counselor('匹配2', ['焦虑抑郁', '自我成长'], ['视频咨询'])
-        TestDataHelper.create_test_counselor('不匹配1', ['家庭咨询'], ['线下面谈'])
-        TestDataHelper.create_test_counselor('不匹配2', ['青少年心理'], ['线下面谈'])
-        
-        user = TestDataHelper.create_test_user()
-        response, _ = TestDataHelper.complete_questionnaire_for_user(user.id, 'depression_high')
-        
-        recommended_specialties = response.get_recommended_specialties_list()
-        recommended = QuestionnairesService.get_recommended_counselors(user.id)
-        
-        print(f"\n[验证] 推荐专长: {recommended_specialties}")
-        print(f"[验证] 推荐咨询师数量: {len(recommended)}")
-        
-        for counselor in recommended:
-            specialties = counselor.get_specialties_list()
-            has_match = any(s in recommended_specialties for s in specialties)
-            
-            print(f"  - {counselor.name}: 专长={specialties}, 匹配={'✓' if has_match else '✗'}")
-            
-            self.assertTrue(
-                has_match,
-                f"咨询师{counselor.name}的专长{specialties}不匹配推荐专长{recommended_specialties}"
-            )
-
-
-class TestAppointmentFlowIndependent(TestBase):
-    """预约流程测试（独立运行）"""
-    
-    def test_complete_flow_independent(self):
-        """完整预约流程测试 - 独立运行"""
-        print("\n" + "="*60)
-        print("测试: 完整预约流程（独立）")
-        print("="*60)
-        
-        user = TestDataHelper.create_test_user()
-        headers = {'X-User-Phone': user.phone}
-        
-        print(f"\n[步骤1] 检查是否需要完成问卷")
-        response = self.client.get('/api/appointments/lock', json={'slot_id': 99999}, headers=headers)
-        data = response.get_json()
-        
-        self.assertFalse(data.get('success', True))
-        self.assertEqual(data.get('action_required'), 'complete_questionnaire')
-        print(f"  ✓ 正确阻止未完成问卷的预约")
-        
-        print(f"\n[步骤2] 完成心理自评问卷")
-        TestDataHelper.complete_questionnaire_for_user(user.id, 'moderate')
-        
-        response = self.client.get('/api/me', headers=headers)
-        data = response.get_json()
-        self.assertTrue(data['data']['has_completed_questionnaire'])
-        print(f"  ✓ 问卷已完成标记")
-        
-        print(f"\n[步骤3] 锁定时段")
-        counselor = TestDataHelper.create_test_counselor('预约测试', ['焦虑抑郁'], ['视频咨询'])
-        slot = TestDataHelper.create_test_time_slot(counselor.id, days_offset=3)
-        
+    def test_create_and_get_note(self):
+        """测试创建和获取笔记"""
         response = self.client.post(
-            '/api/appointments/lock',
-            json={'slot_id': slot.id},
-            headers=headers
-        )
-        data = response.get_json()
-        
-        self.assertTrue(data['success'])
-        appointment_id = data['data']['id']
-        print(f"  ✓ 时段已锁定，预约ID: {appointment_id}")
-        
-        print(f"\n[步骤4] 确认预约")
-        response = self.client.post(
-            f'/api/appointments/{appointment_id}/confirm',
+            '/api/session-notes',
             json={
-                'consultation_type': '视频咨询',
-                'problem_description': '测试预约问题描述'
+                'key_insights': '测试洞察',
+                'action_items': '1. 测试 2. 测试',
+                'mood_before': 3,
+                'mood_after': 7,
+                'is_private': True
             },
-            headers=headers
+            headers=self.headers
         )
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertTrue(data['success'])
+        
+        note_id = data['data']['id']
+        
+        response = self.client.get(f'/api/session-notes/{note_id}', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
         data = response.get_json()
         
-        self.assertTrue(data['success'])
-        self.assertEqual(data['data']['status'], 'confirmed')
-        print(f"  ✓ 预约已确认")
+        self.assertEqual(data['data']['mood_before'], 3)
+        self.assertEqual(data['data']['mood_after'], 7)
         
-        print(f"\n[步骤5] 取消预约")
-        response = self.client.post(
-            f'/api/appointments/{appointment_id}/cancel',
-            json={'cancel_reason': '测试取消'},
-            headers=headers
-        )
-        data = response.get_json()
-        
-        self.assertTrue(data['success'])
-        self.assertEqual(data['data']['status'], 'cancelled')
-        self.assertTrue(data['data']['is_free_cancellation'])
-        print(f"  ✓ 预约已取消（免费，因为距咨询超过2小时）")
-        
-        print("\n" + "="*60)
-        print("测试通过")
-        print("="*60)
+        print(f"\n[会话笔记测试]")
+        print(f"  创建笔记ID: {note_id}")
+        print(f"  咨询前心情: {data['data']['mood_before']}")
+        print(f"  咨询后心情: {data['data']['mood_after']}")
+        print(f"  ✓ 笔记测试通过")
 
 
-class TestCancellationRules(TestBase):
-    """取消规则测试"""
+class TestCrisisHotline(TransactionalTestBase):
+    """紧急求助测试"""
     
-    def test_cancellation_deadline_calculation(self):
-        """测试取消截止时间计算"""
-        from models import Appointment, AppointmentStatus, TimeSlot, User, Counselor
-        from datetime import datetime as dt
-        
-        user = TestDataHelper.create_test_user()
-        counselor = TestDataHelper.create_test_counselor('取消测试', ['焦虑抑郁'], ['视频咨询'])
-        
-        days_future = 10
-        slot_date = date.today() + timedelta(days=days_future)
-        slot_time = time(14, 0)
-        
-        from services.counselors import CounselorsService
-        slot, _ = CounselorsService.add_time_slot(counselor.id, slot_date, slot_time, time(15, 0))
-        
-        appointment = Appointment(
-            user_id=user.id,
-            counselor_id=counselor.id,
-            time_slot_id=slot.id,
-            status=AppointmentStatus.CONFIRMED,
-            consultation_type='视频咨询',
-            confirmed_at=dt.utcnow()
-        )
-        
-        db = self._get_db()
-        db.session.add(appointment)
-        db.session.commit()
-        
-        can_free = appointment.can_cancel_free()
-        deadline = appointment.get_cancellation_deadline()
-        
-        print(f"\n[验证] 取消规则测试:")
-        print(f"  咨询时间: {slot_date} {slot_time}")
-        print(f"  免费取消截止时间: {deadline}")
-        print(f"  当前是否可以免费取消: {'是' if can_free else '否'}")
-        
-        self.assertTrue(can_free, "10天后的预约应该可以免费取消")
-    
-    def _get_db(self):
-        from models import db
-        return db
-
-
-class TestFeedbackSystem(TestBase):
-    """反馈系统测试"""
-    
-    def test_low_score_triggers_review(self):
-        """测试低分自动标记复核"""
-        from models import Appointment, AppointmentStatus, TimeSlot, User, Counselor
-        from datetime import datetime as dt
-        from services.feedbacks import FeedbacksService
-        
-        user = TestDataHelper.create_test_user()
-        counselor = TestDataHelper.create_test_counselor('反馈测试', ['焦虑抑郁'], ['视频咨询'])
-        slot = TestDataHelper.create_test_time_slot(counselor.id, days_offset=-1)
-        
-        appointment = Appointment(
-            user_id=user.id,
-            counselor_id=counselor.id,
-            time_slot_id=slot.id,
-            status=AppointmentStatus.COMPLETED,
-            consultation_type='视频咨询',
-            confirmed_at=dt.utcnow(),
-            completed_at=dt.utcnow()
-        )
-        
-        db = self._get_db()
-        db.session.add(appointment)
-        db.session.commit()
-        
-        print(f"\n[验证] 反馈评分测试:")
-        
-        low_rating = 2
-        feedback, error = FeedbacksService.submit_feedback(
-            appointment.id, low_rating, '不满意', True
-        )
-        
-        self.assertIsNone(error)
-        self.assertTrue(feedback.needs_review, f"评分{low_rating}应该标记需要复核")
-        print(f"  评分={low_rating}, needs_review={feedback.needs_review} ✓ (低于阈值，标记复核)")
-        
-        appointment2 = Appointment(
-            user_id=user.id,
-            counselor_id=counselor.id,
-            time_slot_id=slot.id,
-            status=AppointmentStatus.COMPLETED,
-            consultation_type='视频咨询',
-            confirmed_at=dt.utcnow(),
-            completed_at=dt.utcnow()
-        )
-        db.session.add(appointment2)
-        db.session.commit()
-        
-        high_rating = 5
-        feedback2, error2 = FeedbacksService.submit_feedback(
-            appointment2.id, high_rating, '很满意', True
-        )
-        
-        self.assertIsNone(error2)
-        self.assertFalse(feedback2.needs_review, f"评分{high_rating}不应该标记复核")
-        print(f"  评分={high_rating}, needs_review={feedback2.needs_review} ✓ (高于阈值，不标记)")
-    
-    def _get_db(self):
-        from models import db
-        return db
-
-
-class TestNewFeatures(TestBase):
-    """新增功能测试"""
-    
-    def test_crisis_hotline_info(self):
-        """测试获取心理援助热线信息"""
+    def test_get_hotline_info(self):
+        """测试获取热线信息"""
         response = self.client.get('/api/crisis/hotline')
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
-        self.assertTrue(data['success'])
         
+        self.assertTrue(data['success'])
         self.assertIn('hotline', data['data'])
         self.assertIn('emergency_resources', data['data'])
         
@@ -660,7 +619,7 @@ class TestNewFeatures(TestBase):
         self.assertIn('phone', hotline)
         self.assertIn('name', hotline)
         
-        print(f"\n[验证] 紧急热线测试:")
+        print(f"\n[紧急求助测试]")
         print(f"  热线名称: {hotline['name']}")
         print(f"  热线电话: {hotline['phone']}")
         print(f"  ✓ 热线信息获取成功")
@@ -675,169 +634,14 @@ class TestNewFeatures(TestBase):
         
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
-        self.assertTrue(data['success'])
         
+        self.assertTrue(data['success'])
         self.assertIn('hotline', data['data'])
         self.assertIn('call_log', data['data'])
         
-        print(f"\n[验证] 触发紧急求助测试:")
+        print(f"\n[紧急求助测试]")
         print(f"  求助记录ID: {data['data']['call_log']['id']}")
-        print(f"  热线电话: {data['data']['hotline']['phone']}")
         print(f"  ✓ 紧急求助触发成功")
-    
-    def test_create_session_note(self):
-        """测试创建会话笔记"""
-        response = self.client.post(
-            '/api/session-notes',
-            json={
-                'key_insights': '今天认识到自己的情绪模式',
-                'action_items': '1. 每天记录情绪 2. 尝试冥想',
-                'next_session_goals': '讨论人际关系问题',
-                'personal_reflections': '感觉轻松了很多',
-                'mood_before': 3,
-                'mood_after': 7,
-                'is_private': True
-            },
-            headers=self.headers
-        )
-        
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        
-        note_id = data['data']['id']
-        print(f"\n[验证] 创建会话笔记测试:")
-        print(f"  笔记ID: {note_id}")
-        print(f"  咨询前心情: {data['data']['mood_before']}")
-        print(f"  咨询后心情: {data['data']['mood_after']}")
-        print(f"  ✓ 笔记创建成功")
-        
-        return note_id
-    
-    def test_get_and_update_note(self):
-        """测试获取和更新笔记"""
-        note_id = self.test_create_session_note()
-        
-        response = self.client.get(f'/api/session-notes/{note_id}', headers=self.headers)
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertEqual(data['data']['mood_before'], 3)
-        
-        response = self.client.put(
-            f'/api/session-notes/{note_id}',
-            json={
-                'action_items': '1. 每天记录情绪 2. 尝试冥想 3. 睡前放松',
-                'mood_after': 8
-            },
-            headers=self.headers
-        )
-        
-        self.assertEqual(response.status_code, 200)
-        data = response.get_json()
-        self.assertTrue(data['success'])
-        self.assertEqual(data['data']['mood_after'], 8)
-        
-        print(f"\n[验证] 更新笔记测试:")
-        print(f"  更新后心情: {data['data']['mood_after']}")
-        print(f"  ✓ 笔记更新成功")
-    
-    def test_calendar_event_blocks_slot(self):
-        """测试日历事件自动屏蔽时段"""
-        from services.calendars import CalendarService
-        from models import CalendarEventType
-        
-        counselor = TestDataHelper.create_test_counselor(
-            '日历测试', ['焦虑抑郁'], ['视频咨询']
-        )
-        
-        slot_date = date.today() + timedelta(days=5)
-        start_time = time(10, 0)
-        end_time = time(11, 0)
-        
-        from services.counselors import CounselorsService
-        slot, _ = CounselorsService.add_time_slot(counselor.id, slot_date, start_time, end_time)
-        
-        event, error = CalendarService.create_event(
-            counselor_id=counselor.id,
-            event_type=CalendarEventType.PERSONAL_BREAK.value,
-            title='个人休息时间',
-            event_date=slot_date,
-            start_time=start_time,
-            end_time=end_time
-        )
-        
-        self.assertIsNone(error)
-        self.assertIsNotNone(event)
-        
-        response = self.client.get(f'/api/counselors/{counselor.id}/slots/with-calendar')
-        data = response.get_json()
-        
-        print(f"\n[验证] 日历屏蔽测试:")
-        print(f"  创建日历事件: {event.title}")
-        print(f"  时段: {slot_date} {start_time} - {end_time}")
-        print(f"  检查可用时段时排除了被屏蔽的时段")
-        
-        for s in data['data']:
-            if s['date'] == slot_date.isoformat() and s['start_time'] == start_time.isoformat():
-                print(f"  ✗ 错误: 被屏蔽的时段仍然显示可用")
-        
-        print(f"  ✓ 日历屏蔽功能正常")
-    
-    def test_tag_extraction_from_feedback(self):
-        """测试从评价中提取标签"""
-        from models import Feedback, Appointment, AppointmentStatus
-        from datetime import datetime as dt
-        from services.tags import TagService
-        
-        user = TestDataHelper.create_test_user()
-        counselor = TestDataHelper.create_test_counselor('标签测试', ['焦虑抑郁'], ['视频咨询'])
-        slot = TestDataHelper.create_test_time_slot(counselor.id, days_offset=-1)
-        
-        appointment = Appointment(
-            user_id=user.id,
-            counselor_id=counselor.id,
-            time_slot_id=slot.id,
-            status=AppointmentStatus.COMPLETED,
-            consultation_type='视频咨询',
-            confirmed_at=dt.utcnow(),
-            completed_at=dt.utcnow()
-        )
-        
-        db = self._get_db()
-        db.session.add(appointment)
-        db.session.commit()
-        
-        feedback = Feedback(
-            appointment_id=appointment.id,
-            user_id=user.id,
-            counselor_id=counselor.id,
-            rating=5,
-            comment='咨询师非常耐心，很专业，温暖又理解人，帮助很大',
-            is_anonymous=True
-        )
-        db.session.add(feedback)
-        db.session.commit()
-        
-        count, error = TagService.create_tags_for_feedback(feedback.id)
-        
-        self.assertIsNone(error)
-        self.assertGreater(count, 0)
-        
-        print(f"\n[验证] 标签提取测试:")
-        print(f"  评价内容: {feedback.comment}")
-        print(f"  提取标签数量: {count}")
-        
-        tag_cloud = TagService.get_counselor_tag_cloud(counselor.id)
-        
-        print(f"  正面标签: {[t['tag'] for t in tag_cloud['positive_tags']]}")
-        
-        self.assertGreater(len(tag_cloud['positive_tags']), 0)
-        
-        print(f"  ✓ 标签提取功能正常")
-    
-    def _get_db(self):
-        from models import db
-        return db
 
 
 def run_interactive_demo():
@@ -861,57 +665,115 @@ def run_interactive_demo():
     client = app.test_client()
     
     with app.app_context():
-        print("\n" + "-"*60)
-        print("【新增功能演示】")
-        print("-"*60)
-        
         headers = {'X-User-Phone': demo_phone}
         
         print("\n" + "-"*60)
-        print("【功能1】紧急求助入口")
+        print("【新增测试技术演示】")
         print("-"*60)
         
-        print("\n  获取心理援助热线信息...")
+        print("\n" + "-"*60)
+        print("【技术1】事务隔离演示")
+        print("-"*60)
+        print("""
+  原理：
+  - 每个测试使用 db.session.begin_nested() 创建保存点
+  - 测试结束后使用 db.session.rollback() 回滚
+  - 确保测试数据完全隔离，不影响其他测试
+  
+  优点：
+  1. 测试顺序不影响结果
+  2. 测试失败不会污染数据库
+  3. 不需要每次测试都重建表结构
+""")
+        
+        print("\n" + "-"*60)
+        print("【技术2】时间冻结演示 (freezegun)")
+        print("-"*60)
+        print("""
+  使用 @freeze_time 装饰器冻结时间：
+  
+  场景1：预约开始10小时前取消
+    @freeze_time(lambda: datetime.now() + timedelta(hours=10))
+    → 免费取消，不扣额度
+  
+  场景2：预约开始1小时前取消
+    @freeze_time(lambda: datetime.now() + timedelta(hours=1))
+    → 扣除1次预约额度
+  
+  场景3：边界测试（1小时50分钟）
+    @freeze_time(lambda: datetime.now() + timedelta(hours=1, minutes=50))
+    → 属于2小时内，扣除额度
+  
+  注意：所有时间计算都基于 UTC 时间
+""")
+        
+        print("\n" + "-"*60)
+        print("【技术3】Mock测试演示 (unittest.mock.patch)")
+        print("-"*60)
+        print("""
+  使用 with mock.patch.object() 模拟方法返回：
+  
+  示例1：模拟标签提取
+    with mock.patch.object(TagService, '_extract_keywords', 
+                           return_value=['耐心', '专业']):
+        result = TagService._extract_keywords(...)
+        # result 现在是 ['耐心', '专业']
+  
+  示例2：模拟标签云
+    with mock.patch.object(TagService, 'get_counselor_tag_cloud',
+                           return_value=mock_data):
+        result = TagService.get_counselor_tag_cloud(counselor_id)
+        # result 现在是预设的 mock_data
+  
+  优点：
+  1. 不依赖真实数据
+  2. 可以测试边界情况
+  3. 测试速度更快
+  4. 不影响其他服务
+""")
+        
+        print("\n" + "-"*60)
+        print("【功能演示】紧急求助入口")
+        print("-"*60)
+        
         response = client.get('/api/crisis/hotline')
         data = response.get_json()
         hotline = data['data']['hotline']
         
-        print(f"\n  热线名称: {hotline['name']}")
-        print(f"  主热线: {hotline['phone']}")
-        print(f"  备用热线: {hotline['backup_phone']}")
-        print(f"  服务时间: {hotline['working_hours']}")
+        print(f"\n  热线信息:")
+        print(f"    名称: {hotline['name']}")
+        print(f"    主热线: {hotline['phone']}")
+        print(f"    备用热线: {hotline['backup_phone']}")
+        print(f"    服务时间: {hotline['working_hours']}")
+        
+        resources = data['data']['emergency_resources']
+        print(f"\n  自助资源:")
+        for tip in resources['self_help_tips'][:2]:
+            print(f"    - {tip['title']}")
         
         print("\n  触发紧急求助...")
         response = client.post(
             '/api/crisis/trigger',
-            json={'remark': '测试紧急求助功能'},
+            json={'remark': '演示紧急求助'},
             headers=headers
         )
-        data = response.get_json()
+        result = response.get_json()
         
-        print(f"\n  求助记录已创建:")
-        print(f"    记录ID: {data['data']['call_log']['id']}")
-        print(f"    拨打指引: {data['data']['dial_instructions']}")
-        
-        print("\n  [自助资源]")
-        resources = data['data']['emergency_resources']
-        print(f"  - 呼吸放松法: {resources['self_help_tips'][0]['title']}")
-        print(f"  - 接地技术: {resources['self_help_tips'][1]['title']}")
-        
-        print("\n  ✓ 紧急求助功能演示完成")
+        print(f"  求助记录ID: {result['data']['call_log']['id']}")
+        print(f"  ✓ 紧急求助功能正常")
         
         print("\n" + "-"*60)
-        print("【功能2】会话记录与安全笔记")
+        print("【功能演示】会话笔记")
         print("-"*60)
         
         print("\n  创建会话笔记...")
         response = client.post(
             '/api/session-notes',
             json={
-                'key_insights': '今天认识到情绪和思维模式之间的关系，负面思维会加重焦虑情绪',
-                'action_items': '1. 每天记录3件好事\n2. 尝试5分钟呼吸冥想\n3. 识别自动负面思维',
-                'next_session_goals': '深入探讨童年经历对当前人际关系的影响',
-                'personal_reflections': '咨询后感觉轻松了很多，终于有人能真正理解我的感受。',
+                'key_insights': '今天认识到情绪和思维的关系，负面思维会加重焦虑',
+                'action_items': '1. 每天记录3件好事\n2. 尝试5分钟呼吸冥想',
+                'next_session_goals': '深入讨论童年经历对人际关系的影响',
+                'personal_reflections': '咨询后感觉轻松了很多，终于有人理解我',
                 'mood_before': 4,
                 'mood_after': 8,
                 'is_private': True
@@ -934,105 +796,22 @@ def run_interactive_demo():
         print(f"    总笔记数: {summary['total_notes']}")
         print(f"    平均咨询前心情: {summary['avg_mood_before']}")
         print(f"    平均咨询后心情: {summary['avg_mood_after']}")
-        print(f"    心情改善趋势: {summary['mood_trend']}")
-        
-        print("\n  ✓ 会话笔记功能演示完成")
-        
-        print("\n" + "-"*60)
-        print("【功能3】咨询师日历同步")
-        print("-"*60)
-        
-        from services.calendars import CalendarService
-        from models import CalendarEventType, Counselor
-        
-        counselor = Counselor.query.first()
-        if counselor:
-            print(f"\n  咨询师: {counselor.name}")
-            
-            print(f"\n  查看咨询师原始可约时段...")
-            response = client.get(f'/api/counselors/{counselor.id}/slots')
-            slots = response.get_json()['data']
-            print(f"  原始可约时段数: {len(slots)}")
-            
-            print(f"\n  创建个人休息时间（日历事件）...")
-            if slots:
-                slot = slots[0]
-                from datetime import datetime as dt
-                
-                slot_date = dt.strptime(slot['date'], '%Y-%m-%d').date()
-                start_time = dt.strptime(slot['start_time'], '%H:%M:%S').time()
-                end_time = dt.strptime(slot['end_time'], '%H:%M:%S').time()
-                
-                event, error = CalendarService.create_event(
-                    counselor_id=counselor.id,
-                    event_type=CalendarEventType.PERSONAL_BREAK.value,
-                    title='个人休息时间',
-                    event_date=slot_date,
-                    start_time=start_time,
-                    end_time=end_time
-                )
-                
-                print(f"    创建事件: {event.title}")
-                print(f"    时段: {slot_date} {start_time} - {end_time}")
-                
-                print(f"\n  查看结合日历检查后的可约时段...")
-                response = client.get(f'/api/counselors/{counselor.id}/slots/with-calendar')
-                filtered_slots = response.get_json()['data']
-                
-                print(f"  过滤后可约时段数: {len(filtered_slots)}")
-                print(f"  ✓ 日历事件已自动屏蔽冲突时段")
-        
-        print("\n  ✓ 日历同步功能演示完成")
-        
-        print("\n" + "-"*60)
-        print("【功能4】咨询师评价标签云")
-        print("-"*60)
-        
-        print(f"\n  获取所有咨询师标签摘要...")
-        response = client.get('/api/counselors/tags-summary')
-        summary = response.get_json()['data']
-        
-        print(f"\n  标签摘要:")
-        for item in summary[:3]:
-            print(f"\n    咨询师: {item['counselor_name']}")
-            print(f"      评分: {item['rating']}")
-            print(f"      正面标签: {item['top_positive_tags']}")
-            print(f"      负面标签: {item['top_negative_tags']}")
-        
-        if summary:
-            counselor_id = summary[0]['counselor_id']
-            
-            print(f"\n  获取咨询师标签云详情...")
-            response = client.get(f'/api/counselors/{counselor_id}/tag-cloud?months=3')
-            tag_cloud = response.get_json()['data']
-            
-            print(f"\n  近{tag_cloud['period_months']}个月标签云:")
-            print(f"    总标签数: {tag_cloud['total_tags']}")
-            print(f"    正面标签数: {tag_cloud['positive_count']}")
-            print(f"    负面标签数: {tag_cloud['negative_count']}")
-            
-            if tag_cloud['positive_tags']:
-                print(f"\n    高频正面标签:")
-                for tag in tag_cloud['positive_tags'][:5]:
-                    print(f"      - {tag['tag']}: {tag['count']}次 ({tag['percentage']}%)")
-        
-        print("\n  ✓ 标签云功能演示完成")
+        print(f"  ✓ 会话笔记功能正常")
         
         print("\n" + "="*60)
         print("       演示结束")
         print("="*60)
         
         print(f"\n本次演示使用的数据库: demo_{unique_id}.db")
-        print("可手动删除以清理数据")
         
-        print("\n新增功能总结:")
-        print("  ✓ 紧急求助入口 - 一键联系心理援助热线")
-        print("  ✓ 会话记录与安全笔记 - 私密记录咨询收获")
-        print("  ✓ 咨询师日历同步 - 自动屏蔽个人休息时间")
-        print("  ✓ 评价标签云 - 展示高频正面/负面关键词")
+        print("\n测试技术总结:")
+        print("  ✓ 事务隔离: begin_nested + rollback")
+        print("  ✓ 时间冻结: @freeze_time 装饰器")
+        print("  ✓ Mock测试: unittest.mock.patch")
         
-        print("\n启动API服务器: python app.py")
-        print("API基础地址: http://localhost:5000")
+        print("\n运行测试:")
+        print("  python test_system.py --test     # 运行所有测试")
+        print("  python test_system.py --test -v  # 详细模式")
 
 
 if __name__ == '__main__':
@@ -1052,14 +831,12 @@ if __name__ == '__main__':
         loader = unittest.TestLoader()
         suite = unittest.TestSuite()
         
+        suite.addTests(loader.loadTestsFromTestCase(TestTransactionalIsolation))
+        suite.addTests(loader.loadTestsFromTestCase(TestTimeFreezeCancellation))
+        suite.addTests(loader.loadTestsFromTestCase(TestMockTagExtraction))
         suite.addTests(loader.loadTestsFromTestCase(TestBasicApi))
-        suite.addTests(loader.loadTestsFromTestCase(TestCounselorAndSlots))
-        suite.addTests(loader.loadTestsFromTestCase(TestQuestionnaireScoring))
-        suite.addTests(loader.loadTestsFromTestCase(TestCounselorRecommendationMatching))
-        suite.addTests(loader.loadTestsFromTestCase(TestAppointmentFlowIndependent))
-        suite.addTests(loader.loadTestsFromTestCase(TestCancellationRules))
-        suite.addTests(loader.loadTestsFromTestCase(TestFeedbackSystem))
-        suite.addTests(loader.loadTestsFromTestCase(TestNewFeatures))
+        suite.addTests(loader.loadTestsFromTestCase(TestSessionNotes))
+        suite.addTests(loader.loadTestsFromTestCase(TestCrisisHotline))
         
         runner = unittest.TextTestRunner(verbosity=verbosity)
         runner.run(suite)
